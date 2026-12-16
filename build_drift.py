@@ -20,9 +20,10 @@ def main(argv=None):
     parser.add_argument("before")
     parser.add_argument("after")
     parser.add_argument("--fail-on-drift", action="store_true")
+    parser.add_argument("--expected-baseline-sha256", help="Trusted SHA-256 of the approved baseline")
     args = parser.parse_args(argv)
     try:
-        before, after = snapshot(args.before), snapshot(args.after)
+        before, after = snapshot(args.before, expected=args.expected_baseline_sha256), snapshot(args.after)
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

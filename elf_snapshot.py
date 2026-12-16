@@ -1,9 +1,13 @@
 """Read-only snapshots of trusted Linux ELF artifacts."""
 import hashlib
+import hmac
+import os
 import pathlib
 import re
 import struct
+import stat
 import subprocess
+import tempfile
 
 ELF_SECTION = re.compile(
     r"^\s*\[\s*\d+\]\s+(\S+)\s+(\S+)\s+[0-9a-f]+\s+"
@@ -25,11 +29,51 @@ def readelf(path, flag):
     ).stdout
 
 
-def snapshot(path):
-    path = pathlib.Path(path).resolve(strict=True)
-    if not path.is_file() or path.stat().st_size > 32 * 1024 * 1024:
-        raise ValueError("expected a regular ELF file at most 32 MiB")
-    data = path.read_bytes()
+MAX_ELF_BYTES = 32 * 1024 * 1024
+
+
+def read_artifact(path):
+    """Copy a bounded regular file using one descriptor; don't follow final symlinks."""
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags), "rb") as source:
+        before = os.fstat(source.fileno())
+        if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= MAX_ELF_BYTES:
+            raise ValueError("expected a nonempty regular ELF file at most 32 MiB")
+        data = source.read(MAX_ELF_BYTES + 1)
+        after = os.fstat(source.fileno())
+    if (len(data) != before.st_size
+            or (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+            != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)):
+        raise ValueError("artifact changed during intake")
+    return data
+
+
+def validate_pin(sha256, expected):
+    if expected is None:
+        return
+    if not isinstance(expected, str) or not re.fullmatch(r"[a-fA-F0-9]{64}", expected):
+        raise ValueError("expected baseline SHA-256 must be 64 hexadecimal characters")
+    if not hmac.compare_digest(sha256, expected.lower()):
+        raise ValueError("baseline SHA-256 does not match the trusted pin")
+
+
+def snapshot(path, expected=None):
+    return snapshot_bytes(read_artifact(path), expected)
+
+
+def snapshot_bytes(data, expected=None):
+    """Use exactly the same private bytes for the digest and GNU readelf."""
+    if not isinstance(data, bytes) or len(data) > MAX_ELF_BYTES:
+        raise ValueError("expected at most 32 MiB of immutable ELF bytes")
+    sha256 = digest(data)
+    validate_pin(sha256, expected)
+    with tempfile.TemporaryDirectory(prefix="elf-drift-") as scratch:
+        frozen = pathlib.Path(scratch) / "artifact.elf"
+        frozen.write_bytes(data)
+        return _parse_frozen(frozen, data, sha256)
+
+
+def _parse_frozen(path, data, sha256):
     if len(data) < 52 or data[:4] != b"\x7fELF" or data[4] not in (1, 2) or data[5] not in (1, 2):
         raise ValueError("expected ELF32 or ELF64 with a valid byte order")
     if data[4] == 2 and len(data) < 64:
@@ -60,5 +104,5 @@ def snapshot(path):
                 entry = (kind, binding, int(size))
                 if entry not in symbols.setdefault(symbol, []):
                     symbols[symbol].append(entry)
-    return {"sha256": digest(data), "metadata": metadata, "sections": sections,
+    return {"sha256": sha256, "metadata": metadata, "sections": sections,
             "symbols": {key: sorted(value) for key, value in symbols.items()}}
